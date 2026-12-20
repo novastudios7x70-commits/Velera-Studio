@@ -91,6 +91,14 @@ export async function runOldApproach(
 ): Promise<RunOldApproachResult> {
   const promptText = buildOldPrompt(transcript, maxEndSeconds);
   const promptHash = sha256PromptHash(promptText);
+  // The literal values old actually sends — recorded on every attempt
+  // below, independently, the same way RecordingFakeClient/
+  // RecordingLiveClient capture them for "new". Old builds this request
+  // itself, so there's no separate "actual vs intended" distinction here
+  // the way there is for "new" — but attempts still record it directly,
+  // not derived later from some other field, matching AttemptCapture's
+  // own contract that this is never silently assumed uniform.
+  const maxTokens = 1500;
   const attempts: AttemptCapture[] = [];
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -98,7 +106,7 @@ export async function runOldApproach(
     try {
       const message = await client.messages.create({
         model: modelIdentifier,
-        max_tokens: 1500,
+        max_tokens: maxTokens,
         messages: [{ role: "user", content: promptText }],
       });
 
@@ -106,7 +114,7 @@ export async function runOldApproach(
       const rawResponseText = textBlock?.text ?? null;
 
       if (rawResponseText === null) {
-        attempts.push({ attemptNumber, promptText, promptHash, rawResponseText: null, threwError: false, parseSucceeded: false });
+        attempts.push({ attemptNumber, promptText, promptHash, model: modelIdentifier, maxTokens, rawResponseText: null, threwError: false, parseSucceeded: false });
         continue;
       }
 
@@ -115,6 +123,8 @@ export async function runOldApproach(
         attemptNumber,
         promptText,
         promptHash,
+        model: modelIdentifier,
+        maxTokens,
         rawResponseText,
         threwError: false,
         parseSucceeded: parsedSegments !== null,
@@ -128,6 +138,8 @@ export async function runOldApproach(
         attemptNumber,
         promptText,
         promptHash,
+        model: modelIdentifier,
+        maxTokens,
         rawResponseText: null,
         threwError: true,
         errorMessage: err instanceof Error ? err.message : String(err),

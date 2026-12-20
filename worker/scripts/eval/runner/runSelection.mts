@@ -1,12 +1,26 @@
 // Orchestrates the full evaluation matrix: 10 fixtures x {old, new} x N
 // runs, plus the zero-cost new-prompt-no-snap derivation. This phase is
-// strictly offline — every run here is driven by a RecordingFakeClient
-// backed by scripted responses the caller supplies; nothing in this file
-// constructs a real Anthropic client or reads any environment variable.
-// A future, separately-authorized phase would swap the fake client for a
-// real one and pass a real, explicitly-resolved model identifier — this
-// file's shape already supports that without changes, since modelIdentifier
-// and the response source are both caller-supplied, never assumed here.
+// strictly offline — by default every run here is driven by a
+// RecordingFakeClient backed by scripted responses the caller supplies;
+// nothing in this file constructs a real Anthropic client or reads any
+// environment variable. Client CONSTRUCTION is injectable
+// (DryRunOptions.makeClient) so a future, separately-authorized live phase
+// can supply a RecordingLiveClient (liveClient.mts) wrapping a real,
+// already-constructed Anthropic client instead — this file never builds
+// that client itself, and the default (fake) path remains fully
+// functional and unchanged when makeClient is omitted.
+//
+// Model consistency: "old" has always used options.modelIdentifier
+// directly (it builds its own request). "new" calls real production
+// code, which otherwise sends `model: env.anthropicModel` — so, by
+// default (no makeClient), this file now ALWAYS wraps "new"'s client in
+// a RecordingLiveClient that overrides the model to options.modelIdentifier
+// too, in both the default fake-client path and a future live one. This
+// means the same explicit model reaches both approaches unconditionally,
+// not just by convention in how a caller happens to write makeClient —
+// and makeClient itself now receives modelIdentifier as an explicit
+// argument, so a custom live implementation has it directly rather than
+// needing to close over DryRunOptions itself.
 
 import { FIXTURES } from "../fixtures/index.mjs";
 import { fixtureToTranscript, maxEndSecondsFor } from "./fixtureTranscript.mjs";
@@ -18,6 +32,8 @@ import {
   validateRequestConfig,
   EXPECTED_MAX_TOKENS,
 } from "./newApproach.mjs";
+import type { RecordingClient } from "./newApproach.mjs";
+import { RecordingLiveClient } from "./liveClient.mjs";
 import { deriveNoSnapResult, replayNewPipeline } from "./noSnapAblation.mjs";
 import { extractAndValidate, groupIntoSentences } from "./sharedPipeline.mjs";
 import type { AttemptCapture, RawResultsFile, RawRunCapture, RunFailure } from "./types.mjs";
@@ -31,8 +47,51 @@ export interface DryRunOptions {
   // Each element simulates one attempt's raw response text; "__THROW__"
   // simulates a thrown API error on that attempt, "__NO_TEXT_BLOCK__" a
   // response with no text content block at all — see RecordingFakeClient.
+  // Ignored for a given (fixtureId, variant, runNumber) when makeClient
+  // supplies its own client for that call instead.
   scriptResponses: (fixtureId: string, variant: "old" | "new", runNumber: number) => string[];
   capturedAt: () => string; // injectable clock, so tests can assert on a fixed timestamp
+  // Optional injection point for client construction. Omitted (the
+  // default, and every existing call site's behavior): builds a
+  // RecordingFakeClient from scriptResponses() — for "new", wrapped in a
+  // RecordingLiveClient overriding the model to modelIdentifier (see
+  // header comment) — the fake-client workflow this whole phase relies
+  // on, left fully functional. Supplied: called once per (fixtureId,
+  // variant, runNumber, modelIdentifier) instead of the default
+  // construction, so a future live entry point can hand back a
+  // RecordingLiveClient wrapping a real client — this file itself never
+  // decides which, never constructs a real client, and never reads
+  // process.env either way. modelIdentifier is passed explicitly (the
+  // SAME value for both "old" and "new" calls — it's the same
+  // options.modelIdentifier both times) so a live implementation never
+  // needs to independently close over it to stay consistent.
+  makeClient?: (fixtureId: string, variant: "old" | "new", runNumber: number, modelIdentifier: string) => RecordingClient;
+}
+
+// Reconstructs AttemptCapture[] from a client's raw call log — the same
+// mapping runOneNew()'s normal path already needed, factored out so the
+// catch-block recovery below (see runOneOld()/runOneNew()) can reuse it
+// verbatim instead of duplicating the parse logic. Exported so the mapping
+// itself can be tested directly in isolation (see runSelection.test.mts).
+export function recoverAttemptsFromCalls(
+  calls: RecordingClient["calls"],
+  maxEndSeconds: number,
+  enforceDurationBounds: boolean,
+): AttemptCapture[] {
+  return calls.map((call, i) => {
+    const parsedHere = call.rawResponseText !== null ? extractAndValidate(call.rawResponseText, maxEndSeconds, { enforceDurationBounds }) : null;
+    return {
+      attemptNumber: (i + 1) as 1 | 2,
+      promptText: call.promptText,
+      promptHash: call.promptHash,
+      model: call.model,
+      maxTokens: call.maxTokens,
+      rawResponseText: call.rawResponseText,
+      threwError: call.threwError,
+      errorMessage: call.errorMessage,
+      parseSucceeded: parsedHere !== null,
+    };
+  });
 }
 
 // Thrown at a specific checkpoint (request-config validation, the
@@ -92,13 +151,22 @@ async function runOneOld(
   failures: RunFailure[],
 ): Promise<void> {
   const capturedAt = options.capturedAt();
+  // Hoisted OUTSIDE the try block (not declared with `const` inside it) so
+  // the catch block below can still reach whatever the client had already
+  // recorded even if an exception occurred before the normal attempts-
+  // assignment line ever ran — see recoverAttemptsFromCalls() below. This
+  // closes the defensive gap the Step 3C review identified: previously,
+  // `client` existed only inside the try block's scope, so there was no
+  // way to recover its `.calls` log from the catch block at all.
+  let client: RecordingClient | undefined;
   // Populated as soon as attempts exist, so a failure thrown AFTER that
   // point (e.g. the request-config check below) still has them to
   // preserve — never silently discarded, per the Step 3B audit's fix.
   let attemptsSoFar: AttemptCapture[] = [];
   try {
-    const responses = options.scriptResponses(fixture.id, "old", runNumber);
-    const client = new RecordingFakeClient(responses);
+    client = options.makeClient
+      ? options.makeClient(fixture.id, "old", runNumber, options.modelIdentifier)
+      : new RecordingFakeClient(options.scriptResponses(fixture.id, "old", runNumber));
     const result = await runOldApproach(transcript, maxEndSeconds, client, options.modelIdentifier);
     attemptsSoFar = result.attempts;
 
@@ -111,6 +179,15 @@ async function runOneOld(
 
     captures.push(buildOldRawRunCapture(fixture.id, fixture.version, runNumber, options.modelIdentifier, maxEndSeconds, result, capturedAt));
   } catch (err) {
+    // Best-effort recovery: if nothing set attemptsSoFar through the
+    // normal path (runOldApproach() itself never got to return — not
+    // reachable with today's correct runOldApproach(), which catches
+    // every per-attempt failure internally and always returns normally,
+    // but defended against regardless), fall back to whatever the client
+    // itself already logged. "old" never enforces duration bounds.
+    if (attemptsSoFar.length === 0 && client) {
+      attemptsSoFar = recoverAttemptsFromCalls(client.calls, maxEndSeconds, false);
+    }
     pushFailure(failures, fixture.id, "old", runNumber, "old-approach-orchestration", err, capturedAt, attemptsSoFar);
   }
 }
@@ -125,36 +202,40 @@ async function runOneNew(
   failures: RunFailure[],
 ): Promise<RawRunCapture | null> {
   const capturedAt = options.capturedAt();
+  // Hoisted outside the try block for the same reason as runOneOld() —
+  // see that function's comment.
+  let client: RecordingClient | undefined;
   let attemptsSoFar: AttemptCapture[] = [];
   try {
-    const responses = options.scriptResponses(fixture.id, "new", runNumber);
-    const client = new RecordingFakeClient(responses);
+    // "New" calls real production code, which otherwise always sends
+    // `model: env.anthropicModel` — read internally, from an environment
+    // variable this runner must not read. Rather than leaving "new"'s
+    // model up to whatever that happens to resolve to, the DEFAULT
+    // construction here always wraps the fake delegate in a
+    // RecordingLiveClient overriding the model to options.modelIdentifier
+    // — the same value "old" already uses directly. This is what makes
+    // model consistency between old and new unconditional rather than a
+    // convention a caller's makeClient has to remember to honor; a
+    // supplied makeClient is trusted to do the same (and
+    // validateRequestConfig below now checks it either way).
+    client = options.makeClient
+      ? options.makeClient(fixture.id, "new", runNumber, options.modelIdentifier)
+      : new RecordingLiveClient({ delegate: new RecordingFakeClient(options.scriptResponses(fixture.id, "new", runNumber)), modelOverride: options.modelIdentifier });
     const { finalSegments } = await runNewApproach("spoken", transcript, null, maxEndSeconds, client);
     const sentences = groupIntoSentences(transcript);
 
-    const attempts: AttemptCapture[] = client.calls.map((call, i) => {
-      const parsedHere = call.rawResponseText !== null ? extractAndValidate(call.rawResponseText, maxEndSeconds, { enforceDurationBounds: true }) : null;
-      return {
-        attemptNumber: (i + 1) as 1 | 2,
-        promptText: call.promptText,
-        promptHash: call.promptHash,
-        rawResponseText: call.rawResponseText,
-        threwError: call.threwError,
-        errorMessage: call.errorMessage,
-        parseSucceeded: parsedHere !== null,
-      };
-    });
+    // "new" always enforces duration bounds, matching production's own
+    // filter — see recoverAttemptsFromCalls()'s shared logic.
+    const attempts = recoverAttemptsFromCalls(client.calls, maxEndSeconds, true);
     attemptsSoFar = attempts;
 
-    // "New" calls real production code, which always sends
-    // `model: env.anthropicModel` — read internally, from an environment
-    // variable this runner must not read (see newApproach.mts's
-    // RequestConfigExpectation doc comment). No `model` expectation is
-    // passed here: this honestly reports that limitation rather than
-    // working around it by reading the env var ourselves. max_tokens IS
-    // a literal production never reads from the environment, so it is
-    // fully validated.
-    const configErrors = validateRequestConfig(client.calls, { maxTokens: EXPECTED_MAX_TOKENS });
+    // Now fully validated, both fields — the model override above (or a
+    // correctly-written makeClient) means options.modelIdentifier IS the
+    // value "new" actually sent, the same guarantee "old" has always had.
+    // A mismatch here means the actual request diverged from what was
+    // configured — exactly the "could a live run accidentally use
+    // different models for old and new" risk the Step 3C review raised.
+    const configErrors = validateRequestConfig(client.calls, { model: options.modelIdentifier, maxTokens: EXPECTED_MAX_TOKENS });
     if (configErrors.length > 0) {
       throw new StageError("new-request-config-validation", `request configuration mismatch: ${configErrors.join("; ")}`);
     }
@@ -183,6 +264,12 @@ async function runOneNew(
     captures.push(capture);
     return capture;
   } catch (err) {
+    // Same best-effort recovery as runOneOld() — not reachable with
+    // today's correct runNewApproach() (production catches every
+    // per-attempt failure internally), but defended against regardless.
+    if (attemptsSoFar.length === 0 && client) {
+      attemptsSoFar = recoverAttemptsFromCalls(client.calls, maxEndSeconds, true);
+    }
     pushFailure(failures, fixture.id, "new", runNumber, "new-approach-orchestration", err, capturedAt, attemptsSoFar);
     return null;
   }

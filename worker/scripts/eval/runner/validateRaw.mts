@@ -65,6 +65,10 @@ function validateAttempt(value: unknown, path: string): string[] {
   }
   if (!isNonEmptyString(v.promptText)) errors.push(`${path}.promptText is required and must be a non-empty string`);
   if (!isNonEmptyString(v.promptHash)) errors.push(`${path}.promptHash is required and must be a non-empty string`);
+  if (!isNonEmptyString(v.model)) errors.push(`${path}.model is required and must be a non-empty string`);
+  if (!Number.isInteger(v.maxTokens) || (v.maxTokens as number) <= 0) {
+    errors.push(`${path}.maxTokens is required and must be a positive integer (got: ${JSON.stringify(v.maxTokens)})`);
+  }
   if (v.rawResponseText !== null && typeof v.rawResponseText !== "string") {
     errors.push(`${path}.rawResponseText must be a string or null (got: ${JSON.stringify(v.rawResponseText)})`);
   }
@@ -164,14 +168,59 @@ export function validateRunFailure(value: unknown, path = "failure"): string[] {
   return errors;
 }
 
+function fixtureRunKeyOf(x: { transcriptId: string; runNumber: number }): string {
+  return `${x.transcriptId}::${x.runNumber}`;
+}
+
+/**
+ * Enforces that the same explicit model actually reached every approach
+ * for a given (fixture, repetition) — old, new, and new-prompt-no-snap
+ * alike. Deliberately reads ONLY capture.attempts[].model — the ACTUAL,
+ * per-attempt recorded value — and never capture.modelIdentifier, which
+ * is merely the orchestrator's claimed/intended value and must not be
+ * silently trusted (see RawRunCapture's own doc comment and the Step 3C
+ * review that raised this). This is what turns "old and new use the same
+ * model" from a convention a caller's makeClient has to remember into an
+ * invariant the saved data itself proves or disproves.
+ *
+ * Assumes every capture has already passed validateRawRunCapture (so
+ * every attempt has a valid, non-empty `model`) — call this only after
+ * that has already succeeded, same as validateRawResultsFile does.
+ */
+export function validateModelConsistency(captures: RawRunCapture[]): string[] {
+  const errors: string[] = [];
+  const modelsByRunKey = new Map<string, Map<string, string[]>>(); // runKey -> model -> [promptVariant@attemptNumber, ...]
+
+  for (const capture of captures) {
+    const key = fixtureRunKeyOf(capture);
+    const models = modelsByRunKey.get(key) ?? new Map<string, string[]>();
+    capture.attempts.forEach((a) => {
+      const label = `${capture.promptVariant}@attempt${a.attemptNumber}`;
+      models.set(a.model, [...(models.get(a.model) ?? []), label]);
+    });
+    modelsByRunKey.set(key, models);
+  }
+
+  for (const [key, models] of modelsByRunKey) {
+    if (models.size > 1) {
+      const detail = [...models.entries()].map(([model, labels]) => `"${model}" (${labels.join(", ")})`).join(" vs. ");
+      errors.push(`run key ${key}: inconsistent model identifiers across approaches/attempts — ${detail}`);
+    }
+  }
+
+  return errors;
+}
+
 /**
  * Validates a whole RawResultsFile: every capture and failure
- * individually, plus the cross-cutting rule that makes incomplete/failed
+ * individually, plus the cross-cutting rules that make incomplete/failed
  * runs impossible to confuse with successful ones — no (transcriptId,
  * promptVariant, runNumber) key may appear in BOTH `captures` and
- * `failures` (a run either succeeded or failed, never both), and no key
- * may be duplicated WITHIN `captures` (mirrors ../results/validate.mts's
- * duplicate-run-key check) or WITHIN `failures`.
+ * `failures` (a run either succeeded or failed, never both), no key may
+ * be duplicated WITHIN `captures` (mirrors ../results/validate.mts's
+ * duplicate-run-key check) or WITHIN `failures` — and that old/new/
+ * no-snap all actually used the same model for the same fixture and
+ * repetition (see validateModelConsistency() above).
  */
 export function validateRawResultsFile(value: unknown): RawValidationResult {
   const errors: string[] = [];
@@ -217,6 +266,8 @@ export function validateRawResultsFile(value: unknown): RawValidationResult {
       errors.push(`run key ${key} appears in both captures and failures — a run must not be recorded as both successful and failed`);
     }
   }
+
+  errors.push(...validateModelConsistency(typedCaptures));
 
   return { valid: errors.length === 0, errors };
 }

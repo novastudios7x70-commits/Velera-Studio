@@ -64,6 +64,22 @@ export interface ToRunEvaluationInput {
 }
 
 export function toRunEvaluation(input: ToRunEvaluationInput): RunEvaluation {
+  // The scored record's modelIdentifier must come from the AUTHORITATIVE
+  // per-attempt recorded model (capture.attempts[0].model — see
+  // AttemptCapture's own doc comment), never from capture.modelIdentifier,
+  // which is only the orchestrator's claimed/intended value and must not
+  // be silently trusted (see validateRaw.mts's validateModelConsistency,
+  // which reads the same authoritative field). Every attempt within one
+  // capture shares the same model by construction, so attempts[0] is
+  // representative. Missing attempts is handled the same way
+  // toSegmentEvaluation() handles a missing segment: throw rather than
+  // invent a value — a RawRunCapture that somehow has no attempts has
+  // nothing authoritative to report a model from at all.
+  const firstAttempt = input.capture.attempts[0];
+  if (!firstAttempt) {
+    throw new Error(`capture for ${input.capture.transcriptId} run ${input.capture.runNumber} has no attempts — cannot determine the actual model used`);
+  }
+
   return {
     transcriptId: input.capture.transcriptId,
     promptVariant: input.capture.promptVariant,
@@ -71,7 +87,7 @@ export function toRunEvaluation(input: ToRunEvaluationInput): RunEvaluation {
     segmentCount: input.capture.finalSegments.length,
     varietyScore: input.varietyScore,
     varietyNotes: input.varietyNotes,
-    modelIdentifier: input.capture.modelIdentifier,
+    modelIdentifier: firstAttempt.model,
     promptHash: input.promptHash,
     fixtureVersion: input.capture.fixtureVersion,
     selectionConfig: input.capture.selectionConfig,

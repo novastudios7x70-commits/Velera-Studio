@@ -18,7 +18,24 @@ import type { AttemptCapture, RawRunCapture } from "./types.mjs";
 // because the production parameter has a default value (`= anthropic`),
 // which makes TypeScript widen its recorded parameter type to include
 // `| undefined`; the client itself is never actually optional here.
-type AnthropicMessagesClient = NonNullable<Parameters<typeof selectSegments>[4]>;
+// Exported so liveClient.mts can build a client wrapper that structurally
+// satisfies the exact same seam production's own selectSegments() takes —
+// a REAL Anthropic client instance (production's own `= anthropic`
+// default) already satisfies this type, since it's recovered from that
+// same default's type.
+export type AnthropicMessagesClient = NonNullable<Parameters<typeof selectSegments>[4]>;
+
+// The shape both RecordingFakeClient and liveClient.mts's RecordingLiveClient
+// implement: something that can stand in for the real Anthropic client AND
+// exposes a `calls` log the orchestrator (runSelection.mts) reads directly.
+// Letting runSelection.mts depend on this interface instead of the
+// concrete RecordingFakeClient class is what makes client construction
+// injectable (DryRunOptions.makeClient) without this file needing to know
+// anything about liveClient.mts.
+export interface RecordingClient {
+  readonly calls: RecordedCall[];
+  readonly messages: AnthropicMessagesClient["messages"];
+}
 
 export interface RecordedCall {
   promptText: string;
@@ -98,7 +115,7 @@ export function validateRequestConfig(calls: RecordedCall[], expected: RequestCo
  * matching selectSegments.test.mts's makeFakeClient() convention exactly,
  * so a 2-attempt loop only needs one scripted failure to exercise a retry.
  */
-export class RecordingFakeClient {
+export class RecordingFakeClient implements RecordingClient {
   readonly calls: RecordedCall[] = [];
   private callIndex = 0;
 
@@ -150,7 +167,7 @@ export async function runNewApproach(
   transcript: Transcript | null,
   audioAnalysis: AudioAnalysis | null,
   maxEndSeconds: number,
-  client: RecordingFakeClient,
+  client: RecordingClient,
 ): Promise<RunNewApproachResult> {
   const finalSegments = await selectSegments(contentType, transcript, audioAnalysis, maxEndSeconds, client);
   return { finalSegments, calls: client.calls };
@@ -169,6 +186,8 @@ export function toAttemptCaptures(calls: RecordedCall[]): AttemptCapture[] {
     attemptNumber: (i + 1) as 1 | 2,
     promptText: call.promptText,
     promptHash: call.promptHash,
+    model: call.model,
+    maxTokens: call.maxTokens,
     rawResponseText: call.rawResponseText,
     threwError: call.threwError,
     errorMessage: call.errorMessage,

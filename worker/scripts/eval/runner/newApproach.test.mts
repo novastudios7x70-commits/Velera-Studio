@@ -8,6 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RecordingFakeClient, runNewApproach, toAttemptCaptures, buildRawRunCapture, validateRequestConfig, EXPECTED_MAX_TOKENS } from "./newApproach.mjs";
+import { RecordingLiveClient } from "./liveClient.mjs";
 import { sha256PromptHash } from "./hash.mjs";
 import type { Transcript, TranscriptWord } from "../../../src/lib/database.types.js";
 
@@ -95,6 +96,31 @@ test("runNewApproach falls back to production's real heuristicFallback() after t
   assert.ok(finalSegments.length > 0);
 });
 
+test("every attempt — including after a retry — independently records the actual model and max_tokens it used", async () => {
+  // Production's real selectSegments() always sends `model:
+  // env.anthropicModel` internally — this test must not read that env
+  // var itself (forbidden), so it uses RecordingLiveClient's override to
+  // pin "new"'s actual model to a known value, the same mechanism
+  // runSelection.mts's default construction now uses unconditionally.
+  const transcript = makeTranscript([
+    makeWord("Hello", 0, 400),
+    makeWord("world.", 400, 800),
+    makeWord("More", 1100, 1500),
+    makeWord("content", 1500, 1900),
+    makeWord("here.", 1900, 2300),
+  ]);
+  const delegate = new RecordingFakeClient(["not valid json at all", VALID_RESPONSE]);
+  const client = new RecordingLiveClient({ delegate, modelOverride: "a-specific-model-id" });
+
+  const { calls } = await runNewApproach("spoken", transcript, null, 30, client);
+
+  assert.equal(calls.length, 2, "sanity check: this is actually exercising a retry, not a single attempt");
+  for (const call of calls) {
+    assert.equal(call.model, "a-specific-model-id", "every attempt must record its own actual model, not assume it from elsewhere");
+    assert.equal(call.maxTokens, 1500);
+  }
+});
+
 test("toAttemptCaptures maps each recorded call 1:1, numbering attempts from 1", async () => {
   const transcript = makeTranscript([makeWord("Hello", 0, 400), makeWord("world.", 400, 800)]);
   const client = new RecordingFakeClient(["__THROW__", VALID_RESPONSE]);
@@ -113,6 +139,12 @@ test("toAttemptCaptures maps each recorded call 1:1, numbering attempts from 1",
   // sentence list needed to parse fully.
   assert.equal(attempts[0]!.parseSucceeded, false);
   assert.equal(attempts[1]!.parseSucceeded, false);
+  // model/maxTokens must be carried straight through from the recorded
+  // calls, not dropped — this is exactly the field the Step 3C review
+  // found missing before this fix.
+  assert.equal(attempts[0]!.model, client.calls[0]!.model);
+  assert.equal(attempts[0]!.maxTokens, client.calls[0]!.maxTokens);
+  assert.equal(attempts[1]!.model, client.calls[1]!.model);
 });
 
 test("buildRawRunCapture records promptVariant \"new\" with snapping enabled and preserves run metadata", () => {

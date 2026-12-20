@@ -20,7 +20,7 @@ function makeCapture(overrides: Partial<RawRunCapture> = {}): RawRunCapture {
     runNumber: 1,
     modelIdentifier: "claude-fake-model",
     selectionConfig: { contentType: "spoken", maxEndSeconds: 30, snappingEnabled: true },
-    attempts: [{ attemptNumber: 1, promptText: "p", promptHash: "h", rawResponseText: "r", threwError: false, parseSucceeded: true }],
+    attempts: [{ attemptNumber: 1, promptText: "p", promptHash: "h", model: "claude-fake-model", maxTokens: 1500, rawResponseText: "r", threwError: false, parseSucceeded: true }],
     attemptsUsed: 1,
     usedFallback: false,
     finalSegments: [{ start_time: 0, end_time: 20, hook_type: "emotional", suggested_caption: "wow", confidence: 80 }],
@@ -94,4 +94,45 @@ test("toRunEvaluation allows varietyScore null only to mirror a fallback capture
   });
 
   assert.deepEqual(validateRunEvaluation(evaluation), []);
+});
+
+test("toRunEvaluation uses the AUTHORITATIVE per-attempt model, not a deliberately wrong top-level capture.modelIdentifier", () => {
+  // capture.modelIdentifier CLAIMS one model; the actual recorded
+  // attempt used a different one — exactly the divergence
+  // validateModelConsistency() (validateRaw.mts) is designed to catch at
+  // the raw-results level. This proves the SCORED conversion path is
+  // equally unwilling to trust the claimed value over the authoritative
+  // recorded one.
+  const capture = makeCapture({
+    modelIdentifier: "deliberately-wrong-claimed-model",
+    attempts: [{ attemptNumber: 1, promptText: "p", promptHash: "h", model: "the-real-recorded-model", maxTokens: 1500, rawResponseText: "r", threwError: false, parseSucceeded: true }],
+  });
+
+  const evaluation = toRunEvaluation({
+    capture,
+    varietyScore: 4,
+    varietyNotes: "",
+    promptHash: capture.attempts[0]!.promptHash,
+    evaluatedAt: "2026-12-05T00:00:00.000Z",
+  });
+
+  assert.equal(evaluation.modelIdentifier, "the-real-recorded-model");
+  assert.notEqual(evaluation.modelIdentifier, "deliberately-wrong-claimed-model");
+  assert.deepEqual(validateRunEvaluation(evaluation), []);
+});
+
+test("toRunEvaluation throws rather than inventing a model identifier when the capture has no attempts", () => {
+  const captureWithNoAttempts = makeCapture({ attempts: [] });
+
+  assert.throws(
+    () =>
+      toRunEvaluation({
+        capture: captureWithNoAttempts,
+        varietyScore: 4,
+        varietyNotes: "",
+        promptHash: "h",
+        evaluatedAt: "2026-12-05T00:00:00.000Z",
+      }),
+    /has no attempts — cannot determine the actual model used/,
+  );
 });

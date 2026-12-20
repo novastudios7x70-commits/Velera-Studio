@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { validateRawRunCapture, validateRunFailure, validateRawResultsFile } from "./validateRaw.mjs";
+import { validateRawRunCapture, validateRunFailure, validateRawResultsFile, validateModelConsistency } from "./validateRaw.mjs";
 import type { RawRunCapture, RunFailure } from "./types.mjs";
 
 function makeAttempt() {
@@ -15,6 +15,8 @@ function makeAttempt() {
     attemptNumber: 1 as const,
     promptText: "prompt text",
     promptHash: "abc123",
+    model: "model-a",
+    maxTokens: 1500,
     rawResponseText: "raw response",
     threwError: false,
     parseSucceeded: true,
@@ -149,4 +151,84 @@ test("validateRawResultsFile surfaces per-record errors without crashing on malf
   assert.equal(result.valid, false);
   assert.ok(result.errors.some((e) => e.startsWith("captures[0]")));
   assert.ok(result.errors.some((e) => e.startsWith("failures[0]")));
+});
+
+// --- Per-attempt model/maxTokens: missing metadata ---
+
+test("rejects an attempt with an empty-string model", () => {
+  const errors = validateRawRunCapture(makeCapture({ attempts: [{ ...makeAttempt(), model: "" }] }));
+  assert.ok(errors.some((e) => e.includes(".model is required")));
+});
+
+test("rejects an attempt with a non-string model", () => {
+  const errors = validateRawRunCapture(makeCapture({ attempts: [{ ...makeAttempt(), model: 42 as unknown as string }] }));
+  assert.ok(errors.some((e) => e.includes(".model is required")));
+});
+
+test("rejects an attempt with a non-integer maxTokens", () => {
+  const errors = validateRawRunCapture(makeCapture({ attempts: [{ ...makeAttempt(), maxTokens: 1500.5 }] }));
+  assert.ok(errors.some((e) => e.includes(".maxTokens is required and must be a positive integer")));
+});
+
+test("rejects an attempt with a non-positive maxTokens", () => {
+  const errors = validateRawRunCapture(makeCapture({ attempts: [{ ...makeAttempt(), maxTokens: 0 }] }));
+  assert.ok(errors.some((e) => e.includes(".maxTokens is required and must be a positive integer")));
+});
+
+test("rejects an attempt with maxTokens missing entirely", () => {
+  const attempt = makeAttempt() as Partial<ReturnType<typeof makeAttempt>>;
+  delete attempt.maxTokens;
+  const errors = validateRawRunCapture(makeCapture({ attempts: [attempt as never] }));
+  assert.ok(errors.some((e) => e.includes(".maxTokens is required")));
+});
+
+// --- Model consistency across approaches: mismatched models ---
+
+test("validateModelConsistency accepts identical models across old/new for the same fixture+repetition", () => {
+  const oldCapture = makeCapture({ promptVariant: "old", attempts: [{ ...makeAttempt(), model: "model-a" }] });
+  const newCapture = makeCapture({ promptVariant: "new", attempts: [{ ...makeAttempt(), model: "model-a" }] });
+  assert.deepEqual(validateModelConsistency([oldCapture, newCapture]), []);
+});
+
+test("validateModelConsistency rejects old and new using different models for the same fixture+repetition", () => {
+  const oldCapture = makeCapture({ promptVariant: "old", attempts: [{ ...makeAttempt(), model: "model-a" }] });
+  const newCapture = makeCapture({ promptVariant: "new", attempts: [{ ...makeAttempt(), model: "model-b" }] });
+  const errors = validateModelConsistency([oldCapture, newCapture]);
+  assert.ok(errors.length > 0);
+  assert.ok(errors[0]!.includes("inconsistent model identifiers"));
+  assert.ok(errors[0]!.includes("model-a"));
+  assert.ok(errors[0]!.includes("model-b"));
+});
+
+test("validateModelConsistency does NOT trust capture.modelIdentifier — a mismatch in actual attempts.model is caught even when modelIdentifier claims they match", () => {
+  // Both captures CLAIM the same modelIdentifier, but their actual,
+  // per-attempt recorded model differs — exactly the scenario the Step
+  // 3C review flagged as undetectable before this fix.
+  const oldCapture = makeCapture({ promptVariant: "old", modelIdentifier: "claimed-model", attempts: [{ ...makeAttempt(), model: "model-a" }] });
+  const newCapture = makeCapture({ promptVariant: "new", modelIdentifier: "claimed-model", attempts: [{ ...makeAttempt(), model: "model-b" }] });
+  assert.equal(oldCapture.modelIdentifier, newCapture.modelIdentifier, "sanity check: the claimed values match");
+  const errors = validateModelConsistency([oldCapture, newCapture]);
+  assert.ok(errors.length > 0, "the actual mismatch must still be caught despite the matching claimed modelIdentifier");
+});
+
+test("validateModelConsistency scopes by (transcriptId, runNumber) — different fixtures/repetitions may legitimately use different models", () => {
+  const fixtureA = makeCapture({ transcriptId: "fixture-a", runNumber: 1, attempts: [{ ...makeAttempt(), model: "model-a" }] });
+  const fixtureB = makeCapture({ transcriptId: "fixture-b", runNumber: 1, attempts: [{ ...makeAttempt(), model: "model-b" }] });
+  assert.deepEqual(validateModelConsistency([fixtureA, fixtureB]), []);
+});
+
+test("validateModelConsistency also checks the derived new-prompt-no-snap capture against old/new for the same run", () => {
+  const oldCapture = makeCapture({ promptVariant: "old", attempts: [{ ...makeAttempt(), model: "model-a" }] });
+  const newCapture = makeCapture({ promptVariant: "new", attempts: [{ ...makeAttempt(), model: "model-a" }] });
+  const noSnapCapture = makeCapture({ promptVariant: "new-prompt-no-snap", attempts: [{ ...makeAttempt(), model: "model-b" }] });
+  const errors = validateModelConsistency([oldCapture, newCapture, noSnapCapture]);
+  assert.ok(errors.length > 0);
+});
+
+test("validateRawResultsFile reports a model-consistency mismatch as part of the full file validation", () => {
+  const oldCapture = makeCapture({ promptVariant: "old", attempts: [{ ...makeAttempt(), model: "model-a" }] });
+  const newCapture = makeCapture({ promptVariant: "new", attempts: [{ ...makeAttempt(), model: "model-b" }] });
+  const result = validateRawResultsFile({ captures: [oldCapture, newCapture], failures: [] });
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("inconsistent model identifiers")));
 });

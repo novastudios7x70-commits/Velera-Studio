@@ -21,6 +21,19 @@ export interface AttemptCapture {
   // is independently self-describing.
   promptText: string;
   promptHash: string; // sha256 hex digest of promptText — see hash.mts
+  // The ACTUAL model/max_tokens this attempt's underlying client received
+  // — not what any caller merely intended to send, and never silently
+  // trusted to equal RawRunCapture.modelIdentifier (see that field's own
+  // comment). Recorded independently per attempt, exactly as captured by
+  // RecordingFakeClient/RecordingLiveClient (see newApproach.mts), so a
+  // retry that somehow used a different model or max_tokens than the
+  // first attempt would still be visible here rather than silently
+  // assumed uniform. This is the one authoritative source for "which
+  // model and request configuration actually produced this response" —
+  // see validateRaw.mts's cross-capture model-consistency check, which
+  // reads these fields, never RawRunCapture.modelIdentifier.
+  model: string;
+  maxTokens: number;
   // The raw text block returned by the model for this attempt, exactly as
   // received — null only if the attempt threw before any text was
   // produced, or the response had no text content block at all.

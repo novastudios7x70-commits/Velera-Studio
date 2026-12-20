@@ -158,3 +158,16 @@ test("buildRawRunCapture records promptVariant \"old\" with snapping disabled", 
   assert.equal(capture.attemptsUsed, 1);
   assert.equal(capture.attempts[0]!.promptHash, sha256PromptHash(capture.attempts[0]!.promptText));
 });
+
+test("every attempt — including after a retry — independently records the actual model and max_tokens it used", async () => {
+  const transcript = makeTranscript([makeWord("hello", 0, 400), makeWord("world", 400, 800)]);
+  const client = makeFakeClient(["not valid json at all", VALID_RESPONSE]);
+
+  const result = await runOldApproach(transcript, 30, client, "a-specific-model-id");
+
+  assert.equal(result.attempts.length, 2, "sanity check: this is actually exercising a retry, not a single attempt");
+  for (const attempt of result.attempts) {
+    assert.equal(attempt.model, "a-specific-model-id", "every attempt must record its own model, not assume it from elsewhere");
+    assert.equal(attempt.maxTokens, 1500);
+  }
+});
